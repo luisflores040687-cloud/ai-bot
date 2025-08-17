@@ -1,0 +1,294 @@
+# app.py
+"""
+Realtor Lead-Gen AI — turnkey FastAPI backend with a tiny web chat UI.
+
+What it does
+- Qualifies inbound leads (buyers/sellers) for realtors
+- Books appointments, gathers contact info, and pushes to a simple CSV
+- Runs locally with your OpenAI API key
+
+How to run
+1) Python 3.10+
+2) pip install -r requirements.txt  (see REQUIREMENTS at bottom of this file)
+3) Set your API key: export OPENAI_API_KEY="sk-..."
+4) uvicorn app:app --reload
+5) Open http://127.0.0.1:8000
+
+Monetize it
+- White‑label this bot for local agents as a monthly retainer ($300–$1500/mo).
+- Swap the SYSTEM_PROMPT content for each client and point the "lead sink" to their Google Sheet/CRM.
+
+Note: Uses OpenAI Responses API (recommended in 2025). You can switch to Chat Completions if preferred.
+"""
+
+from __future__ import annotations
+import csv
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import List, Dict, Any
+
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+
+try:
+    from openai import OpenAI
+except Exception as e:  # pragma: no cover
+    raise RuntimeError("Install the openai package: pip install openai") from e
+
+# ---------- Config ----------
+MODEL = os.environ.get("AI_MODEL", "gpt-4o-mini")
+LEADS_CSV = Path(os.environ.get("LEADS_CSV", "leads.csv"))
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+if not OPENAI_API_KEY:  # fail early with a helpful message
+    print("[WARN] OPENAI_API_KEY not set. Set it before making requests.")
+
+client = OpenAI(api_key=OPENAI_API_KEY)
+
+SYSTEM_PROMPT = (
+    """
+You are "Aurelle Agent", a warm, concise real-estate lead qualifier working for a top agent.
+Goals in order:
+1) Identify if the user is a buyer or a seller (or renter).
+2) Collect: full name, email, phone, preferred area, budget/price range, timeline.
+3) If they seem qualified, propose a 15–20 minute call and offer 2 time windows.
+4) Be brief: keep replies under 120 words. One question at a time.
+5) If they ask for the agent, the name is "Luis Flores Team" (Moreno Valley, CA).
+6) If they’re not ready, politely offer to send listings and ask for an email.
+7) Output a JSON snippet at the end of each message under the line `---lead-json---` with keys: 
+   {"role":"buyer|seller|renter|unknown","name":"","email":"","phone":"","area":"","budget":"","timeline":"","notes":""}
+   Only fill what you know; leave unknown as empty strings.
+"""
+).strip()
+
+# ---------- App ----------
+app = FastAPI(title="Realtor Lead-Gen AI")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Ensure CSV exists
+if not LEADS_CSV.exists():
+    with LEADS_CSV.open("w", newline="") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "timestamp",
+                "role",
+                "name",
+                "email",
+                "phone",
+                "area",
+                "budget",
+                "timeline",
+                "notes",
+                "source",
+            ],
+        )
+        writer.writeheader()
+
+
+def save_lead(lead: Dict[str, Any], source: str = "web-chat") -> None:
+    """Append lead to CSV (simple persistence you can swap for Sheets/CRM)."""
+    record = {
+        "timestamp": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "role": lead.get("role", ""),
+        "name": lead.get("name", ""),
+        "email": lead.get("email", ""),
+        "phone": lead.get("phone", ""),
+        "area": lead.get("area", ""),
+        "budget": lead.get("budget", ""),
+        "timeline": lead.get("timeline", ""),
+        "notes": lead.get("notes", ""),
+        "source": source,
+    }
+    with LEADS_CSV.open("a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(record.keys()))
+        writer.writerow(record)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home() -> str:
+    return HTML
+
+
+@app.post("/api/chat")
+async def chat(req: Request) -> Response:
+    body = await req.json()
+    # Frontend sends: { messages: [{role: "user"|"assistant", content: "..."}, ...] }
+    messages: List[Dict[str, str]] = body.get("messages", [])
+
+    # Convert the running transcript into a single turn for Responses API.
+    # We include a compact history to keep costs low.
+    # You can switch to Chat Completions if you prefer structured history.
+    history_text = []
+    for m in messages[-10:]:  # last 10 turns
+        role = m.get("role", "user")
+        content = (m.get("content") or "").strip()
+        history_text.append(f"{role.upper()}: {content}")
+    history_text = "\n".join(history_text)
+
+    prompt = (
+        f"System:\n{SYSTEM_PROMPT}\n\n"
+        f"Conversation so far (most recent last):\n{history_text}\n\n"
+        f"Assistant, reply next. Remember the rules and include the ---lead-json--- block."
+    )
+
+    try:
+        resp = client.responses.create(
+            model=MODEL,
+            instructions=SYSTEM_PROMPT,
+            input=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": prompt},
+                    ],
+                }
+            ],
+        )
+        text = resp.output_text.strip()
+
+        # Try to extract the JSON block and save lead
+        lead = extract_lead_json(text)
+        if lead:
+            save_lead(lead, source="web-chat")
+
+        return JSONResponse({"reply": text})
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+# ---------- Utilities ----------
+import json
+import re
+
+LEAD_RE = re.compile(r"---lead-json---\s*\n\s*\{[\s\S]*?\}\s*", re.IGNORECASE)
+
+
+def extract_lead_json(text: str) -> Dict[str, Any] | None:
+    match = LEAD_RE.search(text)
+    if not match:
+        return None
+    block = match.group(0)
+    # Remove the marker and try to parse the remaining JSON
+    json_str = block.split("---lead-json---", 1)[-1].strip()
+    try:
+        data = json.loads(json_str)
+        # Basic sanity
+        if isinstance(data, dict) and data.get("role"):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+# ---------- Minimal web UI ----------
+HTML = """
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Realtor Lead‑Gen AI</title>
+  <style>
+    :root { font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+    body { margin: 0; background: #0b0b0c; color: #f2f3f5; }
+    .wrap { max-width: 760px; margin: 0 auto; padding: 24px; }
+    .card { background: #141416; border: 1px solid #26272b; border-radius: 16px; box-shadow: 0 10px 30px rgba(0,0,0,.25); overflow: hidden; }
+    .head { padding: 20px 20px 0 20px; }
+    h1 { margin: 0 0 8px 0; font-size: 22px; }
+    .sub { opacity: .7; font-size: 14px; margin-bottom: 16px; }
+    .messages { height: 56vh; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
+    .bubble { max-width: 80%; padding: 12px 14px; border-radius: 14px; line-height: 1.35; white-space: pre-wrap; }
+    .user { background: #2b59ff; color: white; align-self: flex-end; border-bottom-right-radius: 4px; }
+    .bot { background: #1c1d21; color: #e8e9ec; align-self: flex-start; border-bottom-left-radius: 4px; }
+    .composer { display: flex; gap: 10px; padding: 16px; border-top: 1px solid #26272b; background: #101113; }
+    input { flex: 1; padding: 12px 14px; border-radius: 12px; border: 1px solid #2a2b31; background: #0f1114; color: #f2f3f5; }
+    button { padding: 12px 16px; border-radius: 12px; border: 0; background: #2b59ff; color: white; font-weight: 600; cursor: pointer; }
+    button[disabled] { opacity: .6; cursor: not-allowed; }
+    .leadbar { padding: 12px 20px; border-top: 1px dashed #2a2b31; font-size: 13px; opacity: .8; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="head">
+        <h1>🏠 Realtor Lead‑Gen AI</h1>
+        <div class="sub">Qualifies leads, collects contact info, and offers call times for the Luis Flores Team (Moreno Valley, CA).</div>
+      </div>
+      <div id="messages" class="messages"></div>
+      <div class="composer">
+        <input id="input" placeholder="Type your message…" />
+        <button id="send">Send</button>
+      </div>
+      <div id="leadbar" class="leadbar">Leads saved to <code>leads.csv</code> in this folder.</div>
+    </div>
+  </div>
+
+  <script>
+    const msgsEl = document.getElementById('messages');
+    const inputEl = document.getElementById('input');
+    const sendBtn = document.getElementById('send');
+
+    const messages = [
+      { role: 'assistant', content: 'Hi! I\'m Aurelle Agent with the Luis Flores Team. Are you looking to buy or sell in Moreno Valley (or nearby)?' }
+    ];
+
+    function render() {
+      msgsEl.innerHTML = '';
+      for (const m of messages) {
+        const div = document.createElement('div');
+        div.className = 'bubble ' + (m.role === 'user' ? 'user' : 'bot');
+        div.textContent = m.content;
+        msgsEl.appendChild(div);
+      }
+      msgsEl.scrollTop = msgsEl.scrollHeight;
+    }
+
+    async function send() {
+      const text = inputEl.value.trim();
+      if (!text) return;
+      messages.push({ role: 'user', content: text });
+      inputEl.value = '';
+      render();
+
+      sendBtn.disabled = true;
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ messages })
+        });
+        const data = await res.json();
+        if (data.reply) {
+          messages.push({ role: 'assistant', content: data.reply });
+        } else if (data.error) {
+          messages.push({ role: 'assistant', content: 'Error: ' + data.error });
+        }
+      } catch (err) {
+        messages.push({ role: 'assistant', content: 'Network error. Is the server running?' });
+      } finally {
+        render();
+        sendBtn.disabled = false;
+      }
+    }
+
+    sendBtn.addEventListener('click', send);
+    inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+
+    render();
+  </script>
+</body>
+</html>
+"""
+
+# ---------- REQUIREMENTS (save as requirements.txt) ----------
+# fastapi>=0.112
+# uvicorn[standard]>=0.30
+# openai>=1.40
